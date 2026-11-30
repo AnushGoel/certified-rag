@@ -111,8 +111,14 @@ def test_long_tail_stays_its_own_chunk():
 
 
 def test_overlap_at_least_size_raises():
-    with pytest.raises(ZeroDivisionError | ValueError):
-        rr.chunk_corpus(_corpus("a b c"), FakeTokenizer(), 10, 10, 1, 5)
+    """
+    An overlap at or above the window size cannot produce a positive stride.
+    Equal values made range() raise by accident; larger ones yielded an empty
+    corpus with no error at all. Both are now rejected up front.
+    """
+    for overlap in (10, 11, 50):
+        with pytest.raises(ValueError, match="must be smaller"):
+            rr.chunk_corpus(_corpus("a b c"), FakeTokenizer(), 10, overlap, 1, 5)
 
 
 # ------------------------------------------------------- ranking metrics

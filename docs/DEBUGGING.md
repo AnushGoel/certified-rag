@@ -399,6 +399,33 @@ one-parameter family with monotone risk.
 **Lesson.** A guarantee that has not been simulated is a hope. The failure
 mode here was silent and the numbers looked entirely reasonable.
 
+### A test harness that hid a broken test
+
+**Presented as.** 54 passing locally, one failure the first time the suite
+ran under real pytest in Colab:
+
+```
+TypeError: expected exception must be a BaseException type, not 'UnionType'
+```
+
+**Cause.** The test said `pytest.raises(ZeroDivisionError | ValueError)`.
+pytest wants a tuple; the `|` union type is not accepted. My local runs used
+a hand-written pytest shim that never validated its argument, so the broken
+test passed everywhere except where it mattered.
+
+**And the test was papering over something.** `chunk_corpus` had no explicit
+check on the overlap. An overlap equal to the window size produced stride 0
+and `range()` raised by accident; an overlap *larger* than the window
+produced a negative stride, which yields an empty range - **no chunks, no
+error**, discovered three steps later as an empty corpus.
+
+**Fix.** Explicit validation at the top of the function, and a test that
+checks all three cases rather than catching whatever happened to be thrown.
+
+**Lesson.** This is the second time a harness that normalised away a bug was
+worse than no harness - the notebook line-endings were the first. Run the
+real tool in the real environment before trusting a green result.
+
 ## Dependency problems
 
 ### pip downgrading Colab's environment

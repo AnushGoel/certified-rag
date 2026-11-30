@@ -394,6 +394,13 @@ def chunk_corpus(corpus: pd.DataFrame, tok, size: int, overlap: int,
     retrieval, yet it still occupies an index slot. Short tails are merged
     into the preceding window instead.
     """
+    if overlap >= size:
+        # Without this, stride == 0 raises deep inside range() and stride < 0
+        # silently yields no chunks at all - a corpus of zero passages, with
+        # no error, discovered three steps later.
+        raise ValueError(
+            f"chunk_overlap ({overlap}) must be smaller than "
+            f"chunk_tokens ({size}); a non-positive stride cannot advance")
     stride = size - overlap
     rows: list[dict] = []
     texts = (corpus["title"].str.strip() + "\n" + corpus["text"].str.strip()).str.strip()
