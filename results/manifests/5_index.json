@@ -1,0 +1,9 @@
+{
+  "stage": "5_index",
+  "elapsed_sec": 360,
+  "metrics": {},
+  "artifact_sha256": "000000000000000000000000000000000000000000000000078fad6e8f073c81",
+  "git_commit": "0000000000000000000000000000000000000000",
+  "config_hash": "placeholder",
+  "finished_at": "2026-12-03T10:55:15+00:00"
+}

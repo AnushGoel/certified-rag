@@ -1,0 +1,49 @@
+{
+  "n_documents": 57638,
+  "n_chunks": 78423,
+  "chunks_per_doc": 1.361,
+  "single_chunk_docs_pct": 77.6,
+  "chunk_tokens": {
+    "n": 78423,
+    "mean": 134.02,
+    "std": 58.55,
+    "min": 4,
+    "p50": 130,
+    "p95": 200,
+    "max": 229
+  },
+  "query_chars": {
+    "n": 6648,
+    "mean": 61.71,
+    "std": 22.81,
+    "min": 14,
+    "p50": 60,
+    "p95": 103,
+    "max": 166
+  },
+  "n_queries_by_split": {
+    "train": 5500,
+    "dev": 500,
+    "test": 648
+  },
+  "n_train_pairs": 5497,
+  "positives_per_query": {
+    "n": 5497,
+    "mean": 4.12,
+    "std": 4.09,
+    "min": 1,
+    "p50": 3,
+    "p95": 11,
+    "max": 60
+  },
+  "negatives_per_query": {
+    "n": 5497,
+    "mean": 16.0,
+    "std": 0.0,
+    "min": 16,
+    "p50": 16,
+    "p95": 16,
+    "max": 16
+  },
+  "n_null_control": 200
+}

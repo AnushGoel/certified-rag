@@ -1,0 +1,32 @@
+{
+  "1": {
+    "baseline": {
+      "recall@20": 0.728,
+      "ndcg@10": 0.4014
+    },
+    "final": {
+      "recall@20": 0.714,
+      "ndcg@10": 0.3959
+    },
+    "trained": true,
+    "round": 1,
+    "n_triples": 20418,
+    "steps": 850,
+    "delta_recall@20": -0.014
+  },
+  "2": {
+    "baseline": {
+      "recall@20": 0.714,
+      "ndcg@10": 0.3959
+    },
+    "final": {
+      "recall@20": 0.754,
+      "ndcg@10": 0.4187
+    },
+    "trained": true,
+    "round": 2,
+    "n_triples": 20418,
+    "steps": 850,
+    "delta_recall@20": 0.04
+  }
+}

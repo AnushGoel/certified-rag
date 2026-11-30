@@ -1,0 +1,11 @@
+{"system": "BM25", "rung": 0, "metric": "ndcg@10", "value": 0.401, "ci_low": 0.3633, "ci_high": 0.4387, "n": 648}
+{"system": "+ dense (off-the-shelf)", "rung": 1, "metric": "ndcg@10", "value": 0.401, "ci_low": 0.3633, "ci_high": 0.4387, "n": 648}
+{"system": "+ dense (fine-tuned)", "rung": 2, "metric": "ndcg@10", "value": 0.419, "ci_low": 0.381, "ci_high": 0.457, "n": 648}
+{"system": "+ hybrid fusion", "rung": 3, "metric": "ndcg@10", "value": 0.432, "ci_low": 0.3939, "ci_high": 0.4701, "n": 648}
+{"system": "+ reranking", "rung": 4, "metric": "ndcg@10", "value": 0.459, "ci_low": 0.4206, "ci_high": 0.4974, "n": 648}
+{"system": "BM25", "rung": 0, "metric": "recall@20", "value": 0.728, "ci_low": 0.6937, "ci_high": 0.7623, "n": 648}
+{"system": "+ dense (off-the-shelf)", "rung": 1, "metric": "recall@20", "value": 0.732, "ci_low": 0.6979, "ci_high": 0.7661, "n": 648}
+{"system": "+ dense (fine-tuned)", "rung": 2, "metric": "recall@20", "value": 0.754, "ci_low": 0.7208, "ci_high": 0.7872, "n": 648}
+{"system": "+ hybrid fusion", "rung": 3, "metric": "recall@20", "value": 0.772, "ci_low": 0.7397, "ci_high": 0.8043, "n": 648}
+{"system": "+ reranking", "rung": 4, "metric": "recall@20", "value": 0.772, "ci_low": 0.7397, "ci_high": 0.8043, "n": 648}
+{"system": "+ generation", "rung": 5, "metric": "groundedness", "value": 0.642, "ci_low": 0.606, "ci_high": 0.678, "n": 324}

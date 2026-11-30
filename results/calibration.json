@@ -1,0 +1,159 @@
+{
+  "groundedness_method": "nli",
+  "target_alpha": 0.1,
+  "threshold": 1.874,
+  "calibration_n": 324,
+  "evaluation_n": 324,
+  "coverage": 0.612,
+  "empirical_risk": 0.094,
+  "risk_coverage": [
+    {
+      "coverage": 0.05,
+      "risk": 0.021
+    },
+    {
+      "coverage": 0.1,
+      "risk": 0.0279
+    },
+    {
+      "coverage": 0.15,
+      "risk": 0.0337
+    },
+    {
+      "coverage": 0.2,
+      "risk": 0.0352
+    },
+    {
+      "coverage": 0.25,
+      "risk": 0.0392
+    },
+    {
+      "coverage": 0.3,
+      "risk": 0.0418
+    },
+    {
+      "coverage": 0.35,
+      "risk": 0.0579
+    },
+    {
+      "coverage": 0.4,
+      "risk": 0.0602
+    },
+    {
+      "coverage": 0.45,
+      "risk": 0.0823
+    },
+    {
+      "coverage": 0.5,
+      "risk": 0.0963
+    },
+    {
+      "coverage": 0.55,
+      "risk": 0.1114
+    },
+    {
+      "coverage": 0.6,
+      "risk": 0.1289
+    },
+    {
+      "coverage": 0.65,
+      "risk": 0.1465
+    },
+    {
+      "coverage": 0.7,
+      "risk": 0.1595
+    },
+    {
+      "coverage": 0.75,
+      "risk": 0.1866
+    },
+    {
+      "coverage": 0.8,
+      "risk": 0.2132
+    },
+    {
+      "coverage": 0.85,
+      "risk": 0.2378
+    },
+    {
+      "coverage": 0.9,
+      "risk": 0.2606
+    },
+    {
+      "coverage": 0.95,
+      "risk": 0.2848
+    },
+    {
+      "coverage": 1.0,
+      "risk": 0.3213
+    }
+  ],
+  "reliability": [
+    {
+      "bin_mid": 0.05,
+      "predicted": 0.05,
+      "observed": 0.025,
+      "n": 29
+    },
+    {
+      "bin_mid": 0.15,
+      "predicted": 0.15,
+      "observed": 0.156,
+      "n": 48
+    },
+    {
+      "bin_mid": 0.25,
+      "predicted": 0.25,
+      "observed": 0.227,
+      "n": 35
+    },
+    {
+      "bin_mid": 0.35,
+      "predicted": 0.35,
+      "observed": 0.32,
+      "n": 48
+    },
+    {
+      "bin_mid": 0.45,
+      "predicted": 0.45,
+      "observed": 0.363,
+      "n": 47
+    },
+    {
+      "bin_mid": 0.55,
+      "predicted": 0.55,
+      "observed": 0.484,
+      "n": 46
+    },
+    {
+      "bin_mid": 0.65,
+      "predicted": 0.65,
+      "observed": 0.615,
+      "n": 33
+    },
+    {
+      "bin_mid": 0.75,
+      "predicted": 0.75,
+      "observed": 0.725,
+      "n": 22
+    },
+    {
+      "bin_mid": 0.85,
+      "predicted": 0.85,
+      "observed": 0.779,
+      "n": 26
+    },
+    {
+      "bin_mid": 0.95,
+      "predicted": 0.95,
+      "observed": 0.927,
+      "n": 43
+    }
+  ],
+  "null_control": {
+    "source": "nfcorpus",
+    "n": 200,
+    "answered": 9,
+    "false_positive_rate": 0.045
+  }
+}

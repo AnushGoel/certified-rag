@@ -1,0 +1,9 @@
+{
+  "groundedness_mean": 0.642,
+  "groundedness_ci": [
+    0.606,
+    0.678
+  ],
+  "self_refusal_rate": 0.296,
+  "accuracy": 0.541
+}

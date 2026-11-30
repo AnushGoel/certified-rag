@@ -1,0 +1,5 @@
+# Everything the submission notebook needs. Deliberately tiny: a grader must
+# be able to run project_report.ipynb with no GPU, no token and no network.
+pandas>=2.0
+numpy>=1.26
+matplotlib>=3.8
