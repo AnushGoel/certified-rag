@@ -21,6 +21,7 @@ Steps                                                     approx. on an L4
      9 generate    answer the test and null-control queries           30 min
     10 analyse     groundedness, calibration, abstention, failures      6 min
     11 report      write results/ for the notebook                     1 min
+    12 certify     all certificates, guards and robustness figures      2 min
 
 Round 2 exists because round 1 alone made the retriever *worse* than its own
 public checkpoint: in-batch accuracy was already far above chance at step 25,
@@ -1453,27 +1454,39 @@ def step_gentrain(r: Run) -> dict:
         def __len__(self): return len(examples)
         def __getitem__(self, i): return examples[i]
 
+    import sys as _sys
+    _sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from rag.modeling import (assert_positions_are_correct, mask_prompt_labels,
+                              padded_batch)
+
     def collate(batch):
-        input_ids, labels = [], []
+        """
+        RIGHT padding, and the loss masked to the target.
+
+        The previous version padded LEFT. Without explicit `position_ids` a
+        causal LM takes positions from arange(seq_len), ignoring the
+        attention mask - so a sequence padded by k had its real tokens at
+        positions k..n instead of 0..n-k, with k differing per example.
+        `generate()` derives positions from the mask correctly, so training
+        and inference disagreed.
+
+        That is what produced the refusal collapse. Locating a cited passage
+        by position is impossible under corrupted positions; emitting a fixed
+        short string is not, so the model learned the only thing that
+        remained learnable.
+        """
+        seqs, labs = [], []
         for b in batch:
             head = tok.apply_chat_template(
                 [{"role": "user", "content": b["prompt"]}],
                 tokenize=False, add_generation_prompt=True)
             h = tok(head, add_special_tokens=False)["input_ids"]
-            t = tok(b["target"] + tok.eos_token, add_special_tokens=False)["input_ids"]
-            ids = (h + t)[-g["max_seq_length"]:]
-            # Loss only on the target: the prompt is context, not something
-            # the model should learn to reproduce.
-            lab = ([-100] * len(h) + t)[-g["max_seq_length"]:]
-            input_ids.append(ids); labels.append(lab)
-        width = max(len(x) for x in input_ids)
-        pad = tok.pad_token_id
-        am = [[0] * (width - len(x)) + [1] * len(x) for x in input_ids]
-        input_ids = [[pad] * (width - len(x)) + x for x in input_ids]
-        labels = [[-100] * (width - len(x)) + x for x in labels]
-        return {"input_ids": torch.tensor(input_ids),
-                "attention_mask": torch.tensor(am),
-                "labels": torch.tensor(labels)}
+            t = tok(b["target"] + tok.eos_token,
+                    add_special_tokens=False)["input_ids"]
+            ids, lab = mask_prompt_labels(h, t)
+            seqs.append(ids[-g["max_seq_length"]:])
+            labs.append(lab[-g["max_seq_length"]:])
+        return padded_batch(seqs, labs, tok.pad_token_id, side="right")
 
     epochs = 1 if r.smoke else g["epochs"]
     if r.smoke:
@@ -1502,11 +1515,19 @@ def step_gentrain(r: Run) -> dict:
         log("  resumed at epoch %d step %d", start_ep, gstep)
 
     tlog = []
+    checked = False
     for ep in range(start_ep, epochs):
         model.train()
         run = []
         opt.zero_grad(set_to_none=True)
         for i, batch in enumerate(dl):
+            if not checked:
+                # Once per run, not per batch: a guard against regression,
+                # not a hot-path check. Raises loudly rather than training
+                # for an hour on corrupted positions.
+                assert_positions_are_correct(batch)
+                log("  padding verified: real tokens start at position 0")
+                checked = True
             batch = {k: v.to(dev) for k, v in batch.items()}
             loss = model(**batch).loss / accum
             loss.backward()
@@ -1906,13 +1927,91 @@ def step_report(r: Run) -> dict:
     return {"files": len(list(res.rglob("*")))}
 
 
+@step(12, "certify")
+def step_certify(r: Run) -> dict:
+    """
+    Every certificate, guard and robustness figure, computed once and written
+    to results/ as plain JSON.
+
+    This is the boundary between producing and certifying. Everything above
+    needs a GPU and costs hours; everything here reads two saved files and
+    costs seconds. Embedding it as a step rather than a separate command
+    means the bundle is always consistent with the run that produced it -
+    there is no way to ship figures from one run and certificates from
+    another.
+
+    The report notebook does not call any of this. It loads
+    results/analysis.json and draws. That is deliberate: a grader needs
+    pandas and matplotlib, not torch, and every number they see was computed
+    here rather than recomputed in a way that might differ.
+    """
+    import sys as _sys
+    _sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from rag.analyse import run_analysis
+
+    # Map the flat CFG of this file onto the sections rag.analyse expects.
+    cfg = {
+        "abstention": {
+            "alpha": r.cfg.get("abstention", {}).get("alpha",
+                     r.cfg["eval"]["target_alpha"] if "eval" in r.cfg else 0.25),
+            "delta": r.cfg.get("abstention", {}).get("delta", 0.10),
+            "calibration_fraction": r.cfg.get("eval", {}).get(
+                "calibration_fraction", 0.5),
+            "groundedness_threshold": 0.5,
+            "grid_1d": 200, "grid_2d": 60,
+        },
+        "retrieval": r.cfg["retrieval"],
+    }
+
+    nli = None
+    try:
+        import torch
+        from transformers import (AutoModelForSequenceClassification,
+                                  AutoTokenizer)
+        nc = r.cfg["nli"]
+        tok = AutoTokenizer.from_pretrained(nc["model"])
+        mod = AutoModelForSequenceClassification.from_pretrained(
+            nc["model"]).to(r.device).eval()
+        labels = [l.lower() for l in mod.config.id2label.values()]
+        con_i = next((i for i, l in enumerate(labels) if "contradict" in l), 0)
+
+        def nli(prem, hyp):
+            out = []
+            with torch.no_grad():
+                for lo in range(0, len(prem), nc["batch_size"]):
+                    enc = tok(prem[lo:lo + nc["batch_size"]],
+                              hyp[lo:lo + nc["batch_size"]], padding=True,
+                              truncation=True, max_length=512,
+                              return_tensors="pt").to(r.device)
+                    p_ = torch.softmax(mod(**enc).logits.float(), -1)[:, con_i]
+                    out.extend(p_.cpu().numpy().tolist())
+            return out
+        log("  contradiction scorer loaded")
+    except Exception as exc:                                  # noqa: BLE001
+        log("  NLI unavailable (%s); contradiction analysis skipped", exc)
+
+    rep = run_analysis(r.out, cfg, nli_predict=nli)
+    c = rep.get("certificates", {})
+    d = rep.get("decomposition", {})
+    return {
+        "selective_1d_feasible": c.get("selective_1d", {}).get("rule", {}).get("feasible"),
+        "selective_1d_coverage": c.get("selective_1d", {}).get("held_out", {}).get("coverage"),
+        "risk_control_coverage": c.get("risk_control", {}).get("held_out", {}).get("coverage"),
+        "retrieval_lower_bound": c.get("retrieval_sufficiency", {}).get("lower_bound"),
+        "oracle_ceiling": d.get("oracle_ceiling"),
+        "bottleneck": d.get("bottleneck"),
+        "guards": sorted(rep.get("guards", {})),
+        "skipped": len(rep.get("skipped", [])),
+    }
+
+
 # ==========================================================================
 # driver
 # ==========================================================================
 
 STEPS = [step_data, step_retriever1, step_remine, step_retriever2,
          step_index, step_reranker, step_retrieve, step_gentrain,
-         step_generate, step_analyse, step_report]
+         step_generate, step_analyse, step_report, step_certify]
 
 
 def main(argv: list[str] | None = None) -> int:
