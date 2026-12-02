@@ -1592,6 +1592,52 @@ def step_gentrain(r: Run) -> dict:
             "steps": gstep}
 
 
+def continuation_logprob(model, tok, prompts: list[str], continuation: str,
+                         device: str, batch: int = 4) -> np.ndarray:
+    """
+    Mean log-probability of `continuation` following each prompt.
+
+    Free generation forces a binary choice and throws the margin away. The
+    diagnostic measured P("Answer") = 0.62 against P("INSUFFICIENT") = 0.28
+    on an answerable prompt - a perfectly usable signal that greedy decoding
+    then discarded by landing on the wrong side.
+
+    Scoring both options explicitly recovers it, and gives a *continuous*
+    refusal margin rather than a yes/no. That is what the abstention layer
+    wanted all along: a score it can calibrate, not a decision it has to
+    trust.
+
+    Normalised by token count so a long continuation is not penalised simply
+    for being long.
+    """
+    import torch
+    out = []
+    cont_ids = tok(continuation, add_special_tokens=False)["input_ids"]
+    n_cont = len(cont_ids)
+    with torch.no_grad():
+        for lo in range(0, len(prompts), batch):
+            chunk = prompts[lo:lo + batch]
+            seqs, labs = [], []
+            for pr in chunk:
+                h = tok(pr, add_special_tokens=False)["input_ids"]
+                seqs.append((h + cont_ids)[-2048:])
+                labs.append(([-100] * len(h) + cont_ids)[-2048:])
+            width = max(len(x) for x in seqs)
+            pad = tok.pad_token_id
+            # RIGHT padding, as in training: real tokens keep position 0.
+            ids = torch.tensor([x + [pad] * (width - len(x)) for x in seqs]).to(device)
+            att = torch.tensor([[1] * len(x) + [0] * (width - len(x))
+                                for x in seqs]).to(device)
+            lab = torch.tensor([x + [-100] * (width - len(x)) for x in labs]).to(device)
+            logits = model(input_ids=ids, attention_mask=att).logits[:, :-1, :]
+            tgt = lab[:, 1:]
+            lp = torch.log_softmax(logits.float(), dim=-1)
+            picked = lp.gather(2, tgt.clamp(min=0).unsqueeze(-1)).squeeze(-1)
+            picked = picked.masked_fill(tgt == -100, 0.0)
+            out.extend((picked.sum(1) / max(n_cont, 1)).cpu().numpy().tolist())
+    return np.asarray(out, dtype=float)
+
+
 @step(9, "generate")
 def step_generate(r: Run) -> dict:
     import torch
@@ -1675,15 +1721,37 @@ def step_generate(r: Run) -> dict:
     else:
         log("  generator: base model, no adapter")
 
+    # Score the two options rather than letting greedy decoding choose.
+    log("  scoring refusal margin for %d queries", len(items))
+    prompts = [tok.apply_chat_template(
+        [{"role": "user", "content": b["prompt"]}],
+        tokenize=False, add_generation_prompt=True) for b in items]
+    lp_refuse = continuation_logprob(model, tok, prompts, g["refusal_token"],
+                                     r.device, g["batch_size"])
+    lp_answer = continuation_logprob(model, tok, prompts,
+                                     g["answer_prefix"].strip(), r.device,
+                                     g["batch_size"])
+    margin = lp_refuse - lp_answer          # > 0 means refuse
+    log("  refusal margin: mean %+.3f, %.0f%% positive",
+        float(margin.mean()), 100 * float((margin > 0).mean()))
+
     log("  generating for %d queries", len(items))
     outs, t0 = [], time.time()
     answers = _run(items)
-    for b, ans in zip(items, answers):
+    for b, ans, m in zip(items, answers, margin):
         outs.append({**{k: b[k] for k in ("query_id", "question", "chunk_ids",
                                           "top_score", "any_relevant")},
                      "answer": ans,
-                     "self_refused": is_refusal(ans, g["refusal_token"])})
+                     # The decision now comes from the scored margin. The
+                     # generated text is still recorded, so a disagreement
+                     # between the two is visible rather than silent.
+                     "self_refused": bool(m > 0),
+                     "refusal_margin": round(float(m), 4),
+                     "generated_refusal": is_refusal(ans, g["refusal_token"])})
     log("  generated %d answers in %.0fs", len(outs), time.time() - t0)
+    disagree = sum(o["self_refused"] != o["generated_refusal"] for o in outs)
+    log("  margin and greedy decoding disagree on %d/%d queries",
+        disagree, len(outs))
     write_jsonl(r.path("generation", "generations.jsonl.gz"), outs)
     n_ref = sum(o["self_refused"] for o in outs)
     rate = n_ref / max(len(outs), 1)
