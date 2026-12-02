@@ -142,10 +142,12 @@ def build_outcomes(inp: AnalysisInputs, system: str = "hybrid_rerank",
     if inp.has("generations"):
         g = inp.generations
         cols = {c: c for c in ("query_id", "groundedness", "self_refused",
-                               "answer") if c in g.columns}
+                               "answer", "refusal_margin",
+                               "generated_refusal") if c in g.columns}
         top = top.merge(g[list(cols)], on="query_id", how="left")
     for col, default in (("groundedness", np.nan), ("self_refused", False),
-                         ("answer", "")):
+                         ("answer", ""), ("refusal_margin", np.nan),
+                         ("generated_refusal", False)):
         if col not in top:
             top[col] = default
 
@@ -261,6 +263,16 @@ def certificates(outcomes: pd.DataFrame, cfg: dict, seed: int = 0) -> dict:
     uns = real[~real["any_relevant"].astype(bool)]
     out["refusal"] = {
         "overall": round(float(real["self_refused"].mean()), 4),
+        "mean_margin": (round(float(real["refusal_margin"].mean()), 4)
+                        if real["refusal_margin"].notna().any() else None),
+        "margin_separation": (
+            round(float(uns["refusal_margin"].mean()
+                        - sup["refusal_margin"].mean()), 4)
+            if real["refusal_margin"].notna().any() and len(sup) and len(uns)
+            else None),
+        "greedy_disagreement": (
+            round(float((real["self_refused"] != real["generated_refusal"]).mean()), 4)
+            if real["generated_refusal"].notna().any() else None),
         "when_support_retrieved": round(float(sup["self_refused"].mean()), 4)
         if len(sup) else None,
         "when_no_support": round(float(uns["self_refused"].mean()), 4)
