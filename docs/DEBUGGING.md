@@ -426,6 +426,47 @@ checks all three cases rather than catching whatever happened to be thrown.
 worse than no harness - the notebook line-endings were the first. Run the
 real tool in the real environment before trusting a green result.
 
+### Per-example mean loss made a 26% class behave like a 76% one
+
+**The actual cause of the refusal collapse**, found only after the padding
+fix changed nothing at all - loss 0.4670 against 0.4695 before, refusal still
+100%.
+
+**Why the padding fix was inert.** The T4 profile uses
+`train_batch_size: 1`. With one sequence per batch there is nothing to pad,
+so left and right are identical. The padding bug is real and bites on the L4
+profile at batch 2, but it was never active in any run observed here.
+
+**The real mechanism.** `CrossEntropyLoss` averages over non-ignored tokens
+*in the batch*, so at batch size 1 each example is normalised by its own
+target length:
+
+| | share | target tokens | weight on position 0 |
+|---|---|---|---|
+| refusal | 0.26 | 3 | 0.26 / 3 = **0.0867** |
+| answer | 0.74 | 27 | 0.74 / 27 = **0.0274** |
+
+A 3-token refusal concentrates a third of its gradient on position 0; a
+27-token answer spreads the same total across twenty-seven. The ratio is
+3.2 : 1 in favour of refusing.
+
+Predicted P(refusal) at position 0: **0.76**.
+Measured by `diagnose_generator.py`: **0.69 - 0.94**.
+
+That is what had been invisible through four rounds of hypotheses. The class
+balance was 26/74 and the *gradient* balance was 76/24.
+
+**Fix.** Sum-reduce the loss and divide by a fixed `token_norm` instead of
+letting each example normalise itself. Every token then carries equal
+weight whichever example it came from, and position-0 supervision matches
+the true 26/74 prior. The logged value is `loss_sum / n_tok`, a per-token
+mean that stays comparable across batches of different target length.
+
+**Lesson.** Two. When a model moves decisively *against* the class prior, the
+gradient is wrong, not the data - class imbalance cannot produce that and the
+arithmetic says so in one line. And a fix that changes nothing is evidence:
+it rules out a cause, which is worth as much as confirming one.
+
 ## Dependency problems
 
 ### pip downgrading Colab's environment
