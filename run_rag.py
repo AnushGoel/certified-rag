@@ -1488,12 +1488,33 @@ def step_gentrain(r: Run) -> dict:
             labs.append(lab[-g["max_seq_length"]:])
         return padded_batch(seqs, labs, tok.pad_token_id, side="right")
 
+    # ---- token-weighted normalisation ----------------------------------
+    #
+    # HuggingFace's built-in loss is a MEAN over non-ignored tokens in the
+    # batch, so each example is normalised by its own target length. A
+    # 3-token refusal then places 1/3 of its gradient on position 0 while a
+    # 27-token answer places 1/27 - and a 26% class behaves like a 76% one.
+    # Measured P(refusal) at position 0 was 0.69-0.94 against a prior of
+    # 0.26, which this predicts at 0.76.
+    #
+    # Dividing a SUM-reduced loss by a fixed constant instead makes every
+    # token weigh the same whichever example it came from, so position-0
+    # supervision matches the true class balance.
+    _tgt_lens = [len(tok(e["target"] + tok.eos_token,
+                         add_special_tokens=False)["input_ids"])
+                 for e in examples[:256]]
+    token_norm = float(np.mean(_tgt_lens)) * g["train_batch_size"] * g["grad_accum"]
+    log("  mean target %.1f tokens (refusal ~%d, answer ~%d) -> token_norm %.1f",
+        np.mean(_tgt_lens), min(_tgt_lens), max(_tgt_lens), token_norm)
+
     epochs = 1 if r.smoke else g["epochs"]
     if r.smoke:
         # Same compute, four times the optimiser steps. A smoke run at a
         # dozen updates cannot tell a collapsed adapter from an undertrained
         # one, which is the only question worth asking here.
         g = {**g, "grad_accum": r.cfg["smoke"]["gen_grad_accum"]}
+        token_norm = (float(np.mean(_tgt_lens)) * g["train_batch_size"]
+                      * g["grad_accum"])
     dl = DataLoader(DS(), batch_size=g["train_batch_size"], shuffle=True,
                     collate_fn=collate, drop_last=True,
                     generator=torch.Generator().manual_seed(seed))
@@ -1529,9 +1550,19 @@ def step_gentrain(r: Run) -> dict:
                 log("  padding verified: real tokens start at position 0")
                 checked = True
             batch = {k: v.to(dev) for k, v in batch.items()}
-            loss = model(**batch).loss / accum
+            out_ = model(input_ids=batch["input_ids"],
+                         attention_mask=batch["attention_mask"])
+            # Shift for causal LM, then sum rather than mean so that every
+            # token contributes equally regardless of its example's length.
+            logits_ = out_.logits[:, :-1, :]
+            labels_ = batch["labels"][:, 1:]
+            loss_sum = torch.nn.functional.cross_entropy(
+                logits_.reshape(-1, logits_.size(-1)).float(),
+                labels_.reshape(-1), ignore_index=-100, reduction="sum")
+            n_tok = int((labels_ != -100).sum())
+            loss = loss_sum / token_norm
             loss.backward()
-            run.append(loss.detach().item() * accum)
+            run.append(float(loss_sum.detach()) / max(n_tok, 1))
             if (i + 1) % accum == 0:
                 torch.nn.utils.clip_grad_norm_(
                     [p for p in model.parameters() if p.requires_grad], 1.0)
