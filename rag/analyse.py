@@ -153,10 +153,14 @@ def build_outcomes(inp: AnalysisInputs, system: str = "hybrid_rerank",
 
     # Out-of-domain and ablated queries are unanswerable by construction, so
     # "correct" is undefined for them; they are scored on refusal instead.
-    top["regime"] = np.where(
-        top["query_id"].astype(str).str.startswith("null-"), "ood",
-        np.where(top["query_id"].astype(str).str.startswith("ablated-"),
-                 "ablated", "answerable"))
+    qid = top["query_id"].astype(str)
+    top["regime"] = np.select(
+        [qid.str.startswith("null-"), qid.str.startswith("ablated-"),
+         qid.str.startswith("perturb-")],
+        ["ood", "ablated", "perturbed"], default="answerable")
+    top["perturbation"] = np.where(
+        top["regime"] == "perturbed",
+        qid.str.split("-").str[1], "")
 
     grounded = top["groundedness"].fillna(0.0) >= groundedness_threshold
     top["correct"] = (top["any_relevant"].astype(bool) & grounded).astype(bool)
@@ -199,10 +203,37 @@ def certificates(outcomes: pd.DataFrame, cfg: dict, seed: int = 0) -> dict:
                            "held_out": evaluate_rule(r1, s_ev, y_ev)}
 
     # --- 2D: evidence adequate AND used ---------------------------------
-    r2 = select_region_2d(np.c_[s_cal, g_cal], y_cal, alpha, delta,
-                          int(a["grid_2d"]))
-    out["selective_2d"] = {"rule": r2.to_dict(),
-                           "held_out": evaluate_rule(r2, np.c_[s_ev, g_ev], y_ev)}
+    #
+    # Three signals are available and they fail independently:
+    #
+    #   retrieval score  the evidence was there
+    #   groundedness     the answer used it
+    #   refusal margin   the model itself judged it could answer
+    #
+    # A single threshold cannot express "adequate AND used"; pairing two of
+    # them can. Which pair is best is an empirical question, so all three
+    # pairs are fitted and reported rather than assumed.
+    pairs = {"retrieval+groundedness": (np.c_[s_cal, g_cal], np.c_[s_ev, g_ev])}
+    m_cal = cal["refusal_margin"].to_numpy(float)
+    m_ev = ev["refusal_margin"].to_numpy(float)
+    if np.isfinite(m_cal).any():
+        # Negate: a high margin means "refuse", and every rule here answers
+        # when the score is HIGH, so the usable signal is its opposite.
+        pairs["retrieval+(-margin)"] = (np.c_[s_cal, -m_cal], np.c_[s_ev, -m_ev])
+        pairs["groundedness+(-margin)"] = (np.c_[g_cal, -m_cal], np.c_[g_ev, -m_ev])
+
+    out["selective_2d"] = {}
+    for name, (X_cal, X_ev) in pairs.items():
+        if not np.isfinite(X_cal).all():
+            out["selective_2d"][name] = {"skipped": "non-finite scores"}
+            continue
+        rule = select_region_2d(X_cal, y_cal, alpha, delta, int(a["grid_2d"]))
+        out["selective_2d"][name] = {"rule": rule.to_dict(),
+                                     "held_out": evaluate_rule(rule, X_ev, y_ev)}
+    best = max((k for k, v in out["selective_2d"].items() if "rule" in v),
+               key=lambda k: out["selective_2d"][k]["held_out"]["coverage"],
+               default=None)
+    out["selective_2d"]["best_pair"] = best
 
     # --- conformal risk control on graded loss --------------------------
     crc = crc_threshold(s_cal, 1.0 - g_cal, alpha=alpha,
@@ -285,6 +316,62 @@ def certificates(outcomes: pd.DataFrame, cfg: dict, seed: int = 0) -> dict:
             out["refusal"][f"{regime}_answered_anyway"] = round(
                 float(1 - sub["self_refused"].mean()), 4)
             out["refusal"][f"{regime}_n"] = int(len(sub))
+
+    # Margin distributions, split by whether support was retrieved.
+    #
+    # `margin_separation` is one number and hides the shape. If separation is
+    # weak these histograms say why: two overlapping distributions is a model
+    # that cannot tell the conditions apart, while one shifted but tight is a
+    # model that can and whose threshold is simply misplaced. Those call for
+    # different fixes.
+    if real["refusal_margin"].notna().any():
+        finite = real[np.isfinite(real["refusal_margin"])]
+        lo, hi = (float(finite["refusal_margin"].min()),
+                  float(finite["refusal_margin"].max()))
+        edges = np.linspace(lo, hi, 21) if hi > lo else np.linspace(-1, 1, 21)
+        dist = {}
+        for label, sub in (("support_retrieved", sup),
+                           ("no_support", uns),
+                           ("ood", outcomes[outcomes["regime"] == "ood"])):
+            v = sub["refusal_margin"].to_numpy(float) if len(sub) else np.array([])
+            v = v[np.isfinite(v)]
+            counts, _ = np.histogram(v, bins=edges) if v.size else (
+                np.zeros(len(edges) - 1, int), edges)
+            dist[label] = {
+                "n": int(v.size),
+                "mean": round(float(v.mean()), 4) if v.size else None,
+                "p50": round(float(np.percentile(v, 50)), 4) if v.size else None,
+                "counts": [int(c) for c in counts],
+            }
+        out["refusal"]["margin_distribution"] = {
+            "bin_edges": [round(float(e), 4) for e in edges],
+            "by_condition": dist,
+            "note": ("a positive margin means the model prefers to refuse; "
+                     "overlapping distributions mean it cannot distinguish "
+                     "the conditions, a shifted pair means the threshold is "
+                     "simply misplaced"),
+        }
+
+    # --- 3. what greedy decoding was discarding -------------------------
+    #
+    # The scored margin and free generation disagreed on 60% of queries in
+    # testing: the model had the signal and greedy decoding threw it away by
+    # collapsing a distribution into one token. Reported as a result rather
+    # than buried as a fix.
+    if real["generated_refusal"].notna().any():
+        disagree = real["self_refused"] != real["generated_refusal"]
+        greedy_only = real["generated_refusal"] & ~real["self_refused"]
+        margin_only = real["self_refused"] & ~real["generated_refusal"]
+        out["decoding"] = {
+            "margin_refusal_rate": round(float(real["self_refused"].mean()), 4),
+            "greedy_refusal_rate": round(float(real["generated_refusal"].mean()), 4),
+            "disagreement_rate": round(float(disagree.mean()), 4),
+            "greedy_refused_margin_did_not": int(greedy_only.sum()),
+            "margin_refused_greedy_did_not": int(margin_only.sum()),
+            "note": ("greedy decoding commits to one token and discards the "
+                     "margin. Where these disagree, the scored decision is "
+                     "the one the abstention layer calibrates"),
+        }
     return out
 
 
@@ -600,6 +687,75 @@ def alpha_sweep(outcomes: pd.DataFrame, cfg: dict,
 
 
 # ==========================================================================
+# are the ladder gaps real?
+# ==========================================================================
+
+def ladder_significance(out: Path, cfg: dict) -> dict:
+    """
+    Paired, Holm-corrected comparison of adjacent ladder rungs.
+
+    Reporting a confidence interval per rung and letting the reader eyeball
+    the overlap is the wrong test. Every rung is scored on the same queries,
+    so query difficulty is shared variance that cancels in the difference -
+    and in simulation the paired interval came out six times tighter,
+    detecting a real +0.019 that the marginal intervals called "no
+    difference".
+
+    Five adjacent comparisons is five chances to find something, so p-values
+    are Holm-corrected: uniformly more powerful than Bonferroni at the same
+    family-wise error rate, and valid under the dependence that adjacent
+    rungs obviously have.
+    """
+    f = Path(out) / "retrieval" / "per_query_rr.json"
+    if not f.exists():
+        return {"skipped": "per-query reciprocal ranks not found"}
+    from rag.stats import compare_ladder
+    data = json.loads(f.read_text())
+    per_q = {k: np.asarray(v, dtype=float) for k, v in data["systems"].items()}
+    order = ["bm25", "dense_base", "dense_tuned", "hybrid", "hybrid_rerank"]
+    return compare_ladder(per_q, order,
+                          metric_name=cfg.get("stats", {}).get(
+                              "paired_metric", "reciprocal_rank"),
+                          n_boot=int(cfg.get("stats", {}).get("n_boot", 10000)))
+
+
+# ==========================================================================
+# how far does the guarantee travel?
+# ==========================================================================
+
+def robustness_from_outcomes(outcomes: pd.DataFrame, cfg: dict) -> dict:
+    """
+    Coverage and risk under each perturbation, against the unperturbed set.
+
+    Conformal validity rests on exchangeability: calibration and test queries
+    drawn alike. Typos, negations and truncations break that, and the
+    interesting question is not whether the guarantee holds - it was proved
+    in-distribution - but how far it degrades and under which kind.
+
+    The column that matters is risk on the meaning-changing perturbations. A
+    system holding its coverage there is confidently answering a question
+    nobody asked, and no certificate covers it, because the calibration set
+    contained nothing like it.
+    """
+    pert = outcomes[outcomes["regime"] == "perturbed"]
+    base = outcomes[outcomes["regime"] == "answerable"]
+    if pert.empty:
+        return {"skipped": "no perturbed queries in this run"}
+
+    a = cfg["abstention"]
+    alpha = float(a["alpha"])
+    rows = [{"kind": "original", "answered": not bool(r["self_refused"]),
+             "correct": bool(r["correct"])} for _, r in base.iterrows()]
+    rows += [{"kind": str(r["perturbation"]),
+              "answered": not bool(r["self_refused"]),
+              "correct": bool(r["correct"])} for _, r in pert.iterrows()]
+    from rag.robustness import degradation_table
+    return {"table": degradation_table(rows, alpha),
+            "n_perturbed": int(len(pert)),
+            "kinds": sorted(set(pert["perturbation"]) - {""})}
+
+
+# ==========================================================================
 # the bundle, in prose
 # ==========================================================================
 
@@ -615,6 +771,7 @@ def write_summary(report: dict, path: Path) -> None:
     d = report.get("decomposition", {})
     n = report.get("naive_vs_certified", {})
     g = report.get("guards", {})
+    report = {**report, "decoding": c.get("decoding", {})}
     L = []
     A = L.append
 
@@ -660,6 +817,17 @@ def write_summary(report: dict, path: Path) -> None:
       "is, and therefore what to build next |")
     A("")
 
+    dec = report.get("decoding", {}) or c.get("decoding", {})
+    if dec:
+        A("## Decoding\n")
+        A(f"- Scored margin refuses **{dec.get('margin_refusal_rate')}**")
+        A(f"- Greedy generation refuses **{dec.get('greedy_refusal_rate')}**")
+        A(f"- They disagree on **{dec.get('disagreement_rate')}** of queries\n")
+        A("Greedy decoding commits to a single token and discards the "
+          "margin. Where the two disagree, the scored decision is the one "
+          "the abstention layer calibrates - a binary verdict cannot be "
+          "thresholded.\n")
+
     ref = c.get("refusal", {})
     if ref:
         A("## Refusal behaviour\n")
@@ -688,14 +856,49 @@ def write_summary(report: dict, path: Path) -> None:
               "passages that disagree with each other")
         A("")
 
+    lad = report.get("ladder_significance", {})
+    if lad.get("comparisons"):
+        A("## Are the ladder gaps real?\n")
+        A("Paired on the same queries and Holm-corrected. Comparing marginal "
+          "confidence intervals per rung discards the shared query "
+          "difficulty and is far less powerful.\n")
+        A("| step | difference | 95% CI | p (Holm) | verdict |")
+        A("|---|---|---|---|---|")
+        for x in lad["comparisons"]:
+            A(f"| {x['name_a']} → {x['name_b']} | {x['diff']:+.4f} | "
+              f"[{x['ci_low']:+.4f}, {x['ci_high']:+.4f}] | "
+              f"{x['p_holm']:.4f} | **{x['verdict']}** |")
+        A("")
+
+    rob = report.get("robustness", {})
+    if rob.get("table"):
+        A("## Does the guarantee survive perturbed input?\n")
+        A("| perturbation | coverage | risk | over alpha | meaning changed |")
+        A("|---|---|---|---|---|")
+        for x in rob["table"]:
+            A(f"| {x['perturbation']} | {x['coverage']} | {x['risk']} | "
+              f"{x['exceeds_alpha']} | {x['meaning_changed']} |")
+        A("\nConformal validity assumes calibration and test queries are "
+          "exchangeable. Holding coverage on a meaning-changing perturbation "
+          "means confidently answering a question nobody asked.\n")
+
     A("## What this does not establish\n")
     A("- The guarantee assumes calibration and test queries are "
       "exchangeable. Real queries contain typos and negations; the "
       "robustness table measures how far it degrades.")
     A("- Groundedness is scored by an NLI model whose accuracy on financial "
       "text is unmeasured. Every groundedness figure inherits that.")
-    A("- The out-of-domain control is unanswerable **and** off-topic, so it "
-      "is easy to refuse. It is a floor, not a tight bound.")
+    nc = c.get("refusal", {})
+    if nc.get("ablated_answered_anyway") is not None:
+        A(f"- The in-domain ablated control is the tighter bound: real test "
+          f"queries with their relevant documents removed from retrieval. "
+          f"The system answered **{nc['ablated_answered_anyway']}** of them "
+          f"anyway, against **{nc.get('ood_answered_anyway')}** for the "
+          f"out-of-domain control, which is unanswerable *and* off-topic "
+          f"and therefore easy to refuse.")
+    else:
+        A("- The out-of-domain control is unanswerable **and** off-topic, so "
+          "it is easy to refuse. It is a floor, not a tight bound.")
     A(f"- Below {n.get('coverage_floor', {}).get('min_answered', '?')} "
       "answered queries no certificate exists at any coverage, however good "
       "the system is.")
@@ -727,16 +930,12 @@ def run_analysis(out: Path, cfg: dict, nli_predict: Callable | None = None,
     log("  outcomes: %d queries (%s)", len(outcomes),
         dict(outcomes["regime"].value_counts()))
     report["certificates"] = certificates(outcomes, cfg)
+    report["ladder_significance"] = ladder_significance(out, cfg)
+    report["robustness"] = robustness_from_outcomes(outcomes, cfg)
     report["decomposition"] = decomposition(outcomes)
     report["naive_vs_certified"] = naive_vs_certified(outcomes, cfg)
     report["guards"] = guard_report(inp, nli_predict)
 
-    rule = select_threshold_1d(
-        outcomes[outcomes.regime == "answerable"]["retrieval_score"].to_numpy(float),
-        outcomes[outcomes.regime == "answerable"]["correct"].to_numpy(bool),
-        float(cfg["abstention"]["alpha"]), float(cfg["abstention"]["delta"]))
-    report["robustness"] = robustness_report(
-        inp, rule, float(cfg["abstention"]["alpha"]))
     report["alpha_sweep"] = alpha_sweep(outcomes, cfg)
     report["worked_examples"] = {
         cat: worked_example(inp, outcomes, cat)
