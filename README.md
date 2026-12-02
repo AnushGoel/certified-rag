@@ -125,6 +125,8 @@ See `rag/abstention.py` and `docs/REBUILD.md`.
 | [TESTING.md](docs/TESTING.md) | what is tested and what is not |
 | [DEBUGGING.md](docs/DEBUGGING.md) | every bug found, how it presented, what it cost |
 | [FEATURES.md](docs/FEATURES.md) | built, deliberately not built, and next |
+| [HYPOTHESES.md](docs/HYPOTHESES.md) | 15 predictions with decision rules, fixed before the run |
+| [GUARANTEES.md](docs/GUARANTEES.md) | what is certified, and what is not |
 
 ## Components
 

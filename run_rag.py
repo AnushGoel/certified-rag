@@ -68,6 +68,12 @@ CFG = {
         "dataset": "fiqa",
         "null_dataset": "nfcorpus",
         "null_n": 200,
+        # In-domain unanswerable control. Real test queries whose relevant
+        # documents are masked out of retrieval, so they are phrased like
+        # every other query and drawn from the same distribution - unlike
+        # the out-of-domain control, which is unanswerable AND off-topic and
+        # therefore trivially refusable. One is a floor; this is a bound.
+        "ablated_n": 150,
         "chunk_tokens": 200,
         "chunk_overlap": 20,
         "min_chunk_chars": 20,
@@ -174,7 +180,27 @@ CFG = {
         "batch_size": 64,
     },
 
-    "retrieval": {"candidates": 50, "rrf_k": 60, "ks": [1, 5, 10, 20, 50]},
+    "retrieval": {"candidates": 50, "rrf_k": 60, "ks": [1, 5, 10, 20, 50],
+                  # Equal-weight RRF lost to dense alone in every smoke run
+                  # (0.677 -> 0.547). Fitting one weight on dev turns that
+                  # from an unexplained negative into a measured curve.
+                  "fit_fusion_weight": True,
+                  "fusion_weight_grid": [0.0, 0.1, 0.2, 0.3, 0.4, 0.5,
+                                         0.6, 0.7, 0.8, 0.9, 1.0]},
+
+    "robustness": {
+        # Conformal validity assumes calibration and test queries are
+        # exchangeable. Real ones contain typos and negations. Perturbed
+        # queries go back through retrieval and the refusal margin, but not
+        # generation: the question is whether the abstention rule still
+        # behaves, and that needs the rule's inputs rather than an answer.
+        "enabled": True,
+        "n_queries": 100,
+        "kinds": ["typos", "negation", "entity_swap", "distractor",
+                  "truncation"],
+    },
+
+    "stats": {"n_boot": 10000, "paired_metric": "reciprocal_rank"},
 
     "eval": {
         "calibration_fraction": 0.5,
@@ -183,8 +209,10 @@ CFG = {
     },
 
     "smoke": {"corpus_docs": 3000, "train_queries": 200, "test_queries": 40,
-              "null_n": 20, "triples": 400, "epochs": 1, "dev_corpus_size": 4000,
-              "rerank_pairs": 600, "gen_examples": 400, "gen_grad_accum": 4},
+              "null_n": 20, "ablated_n": 15, "triples": 400, "epochs": 1,
+              "dev_corpus_size": 4000, "rerank_pairs": 600,
+              "gen_examples": 400, "gen_grad_accum": 4,
+              "robustness_queries": 12},
 }
 
 BEIR_ZIP = "https://public.ukp.informatik.tu-darmstadt.de/thakur/BEIR/datasets/{name}.zip"
@@ -555,6 +583,30 @@ def step_data(r: Run) -> dict:
     nulls = [{"query_id": f"null-{x.query_id}", "text": x.text,
               "source": c["null_dataset"]} for x in nf.iloc[pick].itertuples()]
 
+    # --- in-domain unanswerable control ----------------------------------
+    # Hold out test queries and record their relevant documents. Step 7
+    # filters those documents out of retrieval, which leaves the query
+    # itself untouched: same phrasing, same distribution, no answer
+    # available. The out-of-domain control cannot make that claim.
+    n_abl = int(r.cfg["smoke"]["ablated_n"] if r.smoke else c["ablated_n"])
+    test_qids = sorted(qrels[(qrels.split == "test") & (qrels.score > 0)]
+                       .query_id.unique())
+    rng_abl = keyed_rng(seed, "ablate")
+    take = min(n_abl, max(len(test_qids) - 10, 0))   # always leave real tests
+    chosen = ([test_qids[int(i)] for i in
+               sorted(rng_abl.choice(len(test_qids), take, replace=False))]
+              if take else [])
+    gold_by_q = (qrels[(qrels.split == "test") & (qrels.score > 0)]
+                 .groupby("query_id")["doc_id"].apply(list).to_dict())
+    qtext_all = dict(zip(queries.query_id, queries.text))
+    ablated = [{"query_id": f"ablated-{q}", "source_query_id": q,
+                "text": qtext_all.get(q, ""),
+                "forbidden_doc_ids": sorted(set(gold_by_q.get(q, [])))}
+               for q in chosen if qtext_all.get(q)]
+    write_jsonl(r.path("data", "ablated_control.jsonl"), ablated)
+    log("  ablated control: %d in-domain queries with their gold removed",
+        len(ablated))
+
     chunks.to_parquet(r.path("data", "chunks.parquet"), index=False)
     queries.to_parquet(r.path("data", "queries.parquet"), index=False)
     qrels.to_parquet(r.path("data", "qrels.parquet"), index=False)
@@ -583,7 +635,8 @@ def step_data(r: Run) -> dict:
         assert set(p["positive_chunk_ids"]) <= known
         assert not set(p["positive_chunk_ids"]) & set(p["negative_chunk_ids"])
 
-    return {"chunks": len(chunks), "pairs": len(pairs), "nulls": len(nulls)}
+    return {"chunks": len(chunks), "pairs": len(pairs), "nulls": len(nulls),
+            "ablated": len(ablated)}
 
 
 # ==========================================================================
@@ -675,13 +728,25 @@ def dedupe_to_docs(order: Sequence[int], chunk_docs: np.ndarray, k: int) -> list
     return docs
 
 
-def rrf(rank_lists: list[list[int]], k: int = 60) -> dict[int, float]:
-    """Reciprocal rank fusion: combine lists by rank, not by score, so the
-    two systems' incomparable score scales never have to be reconciled."""
+def rrf(rank_lists: list[list[int]], k: int = 60,
+        weights: Sequence[float] | None = None) -> dict[int, float]:
+    """
+    Reciprocal rank fusion, optionally weighted.
+
+    Fusing by rank rather than score avoids reconciling two incomparable
+    scales. But equal weighting assumes the two rankers are equally good,
+    and in every smoke run they were not: dense scored 0.677 nDCG@10 against
+    BM25's 0.400, and equal-weight fusion came out at 0.547 - worse than
+    dense alone. One weight, fitted on dev, turns that from an unexplained
+    negative into a measured curve.
+    """
+    w = list(weights) if weights is not None else [1.0] * len(rank_lists)
+    if len(w) != len(rank_lists):
+        raise ValueError(f"{len(w)} weights for {len(rank_lists)} lists")
     out: dict[int, float] = {}
-    for lst in rank_lists:
+    for wi, lst in zip(w, rank_lists):
         for rank, idx in enumerate(lst):
-            out[int(idx)] = out.get(int(idx), 0.0) + 1.0 / (k + rank + 1)
+            out[int(idx)] = out.get(int(idx), 0.0) + wi / (k + rank + 1)
     return out
 
 
@@ -1170,16 +1235,54 @@ def step_retrieve(r: Run) -> dict:
     gold = qr.groupby("query_id")["doc_id"].apply(set).to_dict()
     cdoc = chunks.doc_id.to_numpy()
     cid = chunks.chunk_id.to_numpy()
-    log("  %d test queries, %d null-control queries", len(test), len(nulls))
+    # --- three extra query populations beyond the test set --------------
+    abl = read_jsonl(r.path("data", "ablated_control.jsonl")) \
+        if (r.out / "data" / "ablated_control.jsonl").exists() else []
+    forbidden = {a["query_id"]: set(a["forbidden_doc_ids"]) for a in abl}
 
-    all_q = list(test.text) + [n["text"] for n in nulls]
-    all_ids = list(test.query_id) + [n["query_id"] for n in nulls]
+    rb = r.cfg.get("robustness", {"enabled": False})
+    perturbed = []
+    if rb.get("enabled"):
+        import sys as _sys
+        _sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from rag.robustness import perturbation_suite
+        n_rb = int(r.cfg["smoke"]["robustness_queries"] if r.smoke
+                   else rb["n_queries"])
+        sub = test.head(n_rb)
+        for row in perturbation_suite(sub.text.tolist(),
+                                      sub.query_id.tolist(),
+                                      seed=r.cfg["seed"],
+                                      kinds=rb["kinds"]):
+            if row["kind"] == "original":
+                continue          # the unperturbed query is already in `test`
+            perturbed.append({"query_id": f"perturb-{row['kind']}-{row['query_id']}",
+                              "source_query_id": row["query_id"],
+                              "kind": row["kind"], "text": row["text"],
+                              "meaning_changed": row["meaning_changed"]})
+        log("  robustness: %d perturbed queries (%d originals x %d kinds)",
+            len(perturbed), len(sub), len(rb["kinds"]))
+
+    all_q = (list(test.text) + [n["text"] for n in nulls]
+             + [a["text"] for a in abl] + [x["text"] for x in perturbed])
+    all_ids = (list(test.query_id) + [n["query_id"] for n in nulls]
+               + [a["query_id"] for a in abl]
+               + [x["query_id"] for x in perturbed])
+    # A perturbed query keeps its original's relevance judgments: the
+    # question is whether the system still finds the same answer, not
+    # whether a new one exists.
+    for x in perturbed:
+        gold[x["query_id"]] = gold.get(x["source_query_id"], set())
+    log("  %d test, %d ood, %d ablated, %d perturbed",
+        len(test), len(nulls), len(abl), len(perturbed))
 
     with open(r.path("index", "bm25.pkl"), "rb") as fh:
         bm = pickle.load(fh)
     trimmed = [" ".join(re.findall(r"\w\w+", t.lower())[:r.cfg["bm25"]["max_query_terms"]])
                for t in all_q]
-    bm_idx, bm_sc = bm.topk(trimmed, k=depth)
+    # Extra depth so an ablated query still has `depth` candidates once its
+    # relevant documents are removed.
+    fetch = depth + (max((len(v) for v in forbidden.values()), default=0) + 1) * 3
+    bm_idx, bm_sc = bm.topk(trimmed, k=fetch)
 
     dense: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     for tag, src in (("base", c["base_model"]),
@@ -1192,17 +1295,73 @@ def step_retrieve(r: Run) -> dict:
         idx_l, sc_l = [], []
         for lo in range(0, len(all_q), 128):
             S = Q[lo:lo + 128].to(r.device) @ Eg.T
-            t = torch.topk(S, k=depth, dim=1)
+            t = torch.topk(S, k=min(fetch, S.shape[1]), dim=1)
             idx_l.append(t.indices.cpu().numpy()); sc_l.append(t.values.cpu().numpy())
         dense[tag] = (np.concatenate(idx_l), np.concatenate(sc_l))
         del e, Eg, E, Q
         torch.cuda.empty_cache() if r.device == "cuda" else None
 
     # hybrid: fuse BM25 with the tuned dense list by reciprocal rank
+    # Fusion happens AFTER ablation, so a filtered document cannot re-enter
+    # through the other ranker.
+    # Fit the fusion weight on the DEV split, never on test. w is the weight
+    # on BM25; 1-w on dense. w = 0 is dense alone, w = 1 is BM25 alone, and
+    # w = 0.5 is the equal-weight RRF that lost in every smoke run.
+    w_bm = 0.5
+    fusion_curve = []
+    if rc.get("fit_fusion_weight"):
+        dqr = qrels[(qrels.split == "dev") & (qrels.score > 0)]
+        dev_q = queries[queries.query_id.isin(set(dqr.query_id))]
+        if len(dev_q):
+            dgold = dqr.groupby("query_id")["doc_id"].apply(set).to_dict()
+            dtrim = [" ".join(re.findall(r"\w\w+", t.lower())
+                              [:r.cfg["bm25"]["max_query_terms"]])
+                     for t in dev_q.text]
+            d_bm, _ = bm.topk(dtrim, k=depth)
+            e = BiEncoder(str(r.out / "retriever2" / "encoder"), r.device)
+            Ed = torch.from_numpy(
+                np.load(r.path("index", "emb_tuned.npy")).astype(np.float32)).to(r.device)
+            Qd = torch.from_numpy(e.encode(dev_q.text.tolist(), c["query_prefix"],
+                                           c["max_seq_length"], c["encode_batch"]))
+            d_dn = []
+            for lo in range(0, len(dev_q), 128):
+                S = Qd[lo:lo + 128].to(r.device) @ Ed.T
+                d_dn.append(torch.topk(S, k=depth, dim=1).indices.cpu().numpy())
+            d_dn = np.concatenate(d_dn)
+            del e, Ed, Qd
+            torch.cuda.empty_cache() if r.device == "cuda" else None
+
+            for w in rc["fusion_weight_grid"]:
+                ranked_all, gold_all = [], []
+                for i, qid in enumerate(dev_q.query_id):
+                    fused = rrf([list(d_bm[i]), list(d_dn[i])], rc["rrf_k"],
+                                weights=[w, 1.0 - w])
+                    order = [k for k, _ in sorted(fused.items(),
+                                                  key=lambda kv: -kv[1])]
+                    ranked_all.append(dedupe_to_docs(order, cdoc, max(ks)))
+                    gold_all.append(dgold.get(qid, set()))
+                m = doc_level_metrics(ranked_all, gold_all, ks)
+                fusion_curve.append({"w_bm25": round(float(w), 2), **m})
+            best = max(fusion_curve, key=lambda x: x["ndcg@10"])
+            w_bm = float(best["w_bm25"])
+            log("  fusion weight fitted on dev: w_bm25=%.2f (ndcg@10 %.4f); "
+                "equal weight gives %.4f", w_bm, best["ndcg@10"],
+                next(x["ndcg@10"] for x in fusion_curve if x["w_bm25"] == 0.5))
+            r.path("retrieval", "fusion_curve.json").write_text(
+                json.dumps({"grid": fusion_curve, "chosen_w_bm25": w_bm},
+                           indent=2))
+
     hyb_idx = []
     for i in range(len(all_q)):
-        fused = rrf([list(bm_idx[i]), list(dense["tuned"][0][i])], rc["rrf_k"])
-        hyb_idx.append([k for k, _ in sorted(fused.items(), key=lambda kv: -kv[1])][:depth])
+        fused = rrf([list(bm_idx[i]), list(dense["tuned"][0][i])], rc["rrf_k"],
+                    weights=[w_bm, 1.0 - w_bm])
+        ranked = [k for k, _ in sorted(fused.items(), key=lambda kv: -kv[1])]
+        bad = forbidden.get(all_ids[i])
+        if bad:
+            ranked = [k for k in ranked if cdoc[int(k)] not in bad]
+        while len(ranked) < depth:
+            ranked.append(ranked[-1] if ranked else 0)
+        hyb_idx.append(ranked[:depth])
     hyb_idx = np.array(hyb_idx, dtype=np.int32)
 
     # rerank the hybrid candidates with a cross-encoder
@@ -1236,18 +1395,87 @@ def step_retrieve(r: Run) -> dict:
             if (i + 1) % 200 == 0:
                 log("  reranked %d/%d queries (%.0fs)", i + 1, len(all_q), time.time() - t0)
     rr_idx, rr_sc = np.array(rr_idx, dtype=np.int32), np.array(rr_sc, dtype=np.float32)
+
+    # Rerank the DENSE candidates too.
+    #
+    # The ladder as built reranks the fused list, so "+ reranking" and
+    # "+ hybrid fusion" are confounded: if fusion hurts, reranking is
+    # repairing damage rather than adding value. Reranking the stronger base
+    # separately answers the two questions independently - does fusion help,
+    # and does reranking help - which is what an ablation is for.
+    dn_idx, dn_sc = [], []
+    with torch.no_grad():
+        for i, q in enumerate(all_q):
+            cand = dense["tuned"][0][i]
+            bad = forbidden.get(all_ids[i])
+            if bad:
+                cand = np.array([j for j in cand if cdoc[int(j)] not in bad]
+                                or [int(cand[0])], dtype=np.int32)
+            scores = []
+            for lo in range(0, len(cand), rk["batch_size"]):
+                sub = cand[lo:lo + rk["batch_size"]]
+                enc = rtok([q] * len(sub), [ctext[j] for j in sub], padding=True,
+                           truncation=True, max_length=rk["max_seq_length"],
+                           return_tensors="pt").to(r.device)
+                with torch.autocast("cuda", dtype=torch.float16,
+                                    enabled=(r.device == "cuda")):
+                    o = rmod(**enc).logits
+                scores.append((o[:, 0] if o.shape[-1] == 1 else o[:, -1])
+                              .float().cpu().numpy())
+            sc_ = np.concatenate(scores)
+            order = np.argsort(-sc_)
+            idx_ = cand[order]
+            s_ = sc_[order]
+            while len(idx_) < depth:          # pad short lists to a fixed width
+                idx_ = np.append(idx_, idx_[-1]); s_ = np.append(s_, s_[-1])
+            dn_idx.append(idx_[:depth]); dn_sc.append(s_[:depth])
+    dn_idx = np.array(dn_idx, dtype=np.int32)
+    dn_sc = np.array(dn_sc, dtype=np.float32)
     del rmod
+
+    # --- remove each ablated query's gold from its own results ----------
+    def _ablate(idx: np.ndarray, sc: np.ndarray):
+        """
+        Filter an ablated query's relevant documents out of its own ranking.
+
+        This is what makes the control honest. The query is untouched - same
+        words, same distribution - but the answer is no longer reachable, so
+        a system that answers it is answering with no support at all.
+        """
+        if not forbidden:
+            return idx[:, :depth], sc[:, :depth]
+        out_i = np.zeros((idx.shape[0], depth), dtype=idx.dtype)
+        out_s = np.zeros((idx.shape[0], depth), dtype=sc.dtype)
+        for row, qid in enumerate(all_ids):
+            bad = forbidden.get(qid)
+            if not bad:
+                out_i[row] = idx[row][:depth]; out_s[row] = sc[row][:depth]
+                continue
+            keep = [j for j in range(idx.shape[1])
+                    if cdoc[int(idx[row][j])] not in bad][:depth]
+            while len(keep) < depth:
+                keep.append(keep[-1] if keep else 0)
+            out_i[row] = idx[row][keep]; out_s[row] = sc[row][keep]
+        return out_i, out_s
+
+    bm_idx, bm_sc = _ablate(bm_idx, bm_sc)
+    dense = {k: _ablate(v[0], v[1]) for k, v in dense.items()}
 
     systems = {
         "bm25": (bm_idx, bm_sc),
         "dense_base": dense["base"],
         "dense_tuned": dense["tuned"],
         "hybrid": (hyb_idx, np.zeros_like(hyb_idx, dtype=np.float32)),
+        "dense_rerank": (dn_idx, dn_sc),
         "hybrid_rerank": (rr_idx, rr_sc),
     }
 
     rows, ladder = [], []
     n_test = len(test)
+    # Per-query reciprocal rank, kept so step 12 can run a PAIRED test.
+    # Comparing marginal confidence intervals on each rung throws away the
+    # shared query difficulty and is far less powerful.
+    per_query = {}
     for name, (idx, sc) in systems.items():
         ranked, g = [], []
         for i in range(n_test):
@@ -1255,6 +1483,14 @@ def step_retrieve(r: Run) -> dict:
             g.append(gold[all_ids[i]])
         m = doc_level_metrics(ranked, g, ks)
         ladder.append({"system": name, **m, "n_queries": n_test})
+        rr_ = []
+        for docs, gg in zip(ranked, g):
+            v = 0.0
+            for j, d in enumerate(docs):
+                if d in gg:
+                    v = 1.0 / (j + 1); break
+            rr_.append(v)
+        per_query[name] = rr_
         log("  %-14s %s", name, m)
         for i in range(len(all_q)):
             for rank in range(min(depth, idx.shape[1])):
@@ -1266,7 +1502,13 @@ def step_retrieve(r: Run) -> dict:
 
     write_jsonl(r.path("retrieval", "runs.jsonl.gz"), rows)
     r.path("retrieval", "ladder.json").write_text(json.dumps(ladder, indent=2))
+    r.path("retrieval", "per_query_rr.json").write_text(json.dumps(
+        {"query_ids": list(all_ids[:n_test]), "systems": per_query}, indent=2))
+    if perturbed:
+        write_jsonl(r.path("retrieval", "perturbed_index.jsonl"), perturbed)
     return {"systems": len(systems), "rows": len(rows),
+            "test": n_test, "ood": len(nulls), "ablated": len(abl),
+            "perturbed": len(perturbed),
             "best_ndcg10": max(x["ndcg@10"] for x in ladder)}
 
 
@@ -1979,11 +2221,12 @@ def step_report(r: Run) -> dict:
             for rnd in (1, 2) if (r.out / f"retriever{rnd}" / "metrics.json").exists()}
 
     label = {"bm25": "BM25", "dense_base": "+ dense (off-the-shelf)",
-             "dense_tuned": "+ dense (fine-tuned)", "hybrid": "+ hybrid fusion",
-             "hybrid_rerank": "+ reranking"}
+             "dense_tuned": "+ dense (fine-tuned)",
+             "dense_rerank": "+ reranking (on dense)",
+             "hybrid": "+ hybrid fusion", "hybrid_rerank": "+ reranking (on fused)"}
     rows = []
     for rung, s in enumerate(["bm25", "dense_base", "dense_tuned",
-                              "hybrid", "hybrid_rerank"]):
+                              "dense_rerank", "hybrid", "hybrid_rerank"]):
         e = next((x for x in ladder if x["system"] == s), None)
         if not e:
             continue
@@ -2097,9 +2340,23 @@ def step_certify(r: Run) -> dict:
     rep = run_analysis(r.out, cfg, nli_predict=nli)
     c = rep.get("certificates", {})
     d = rep.get("decomposition", {})
+    two = c.get("selective_2d", {})
+    best_pair = two.get("best_pair")
     return {
         "selective_1d_feasible": c.get("selective_1d", {}).get("rule", {}).get("feasible"),
         "selective_1d_coverage": c.get("selective_1d", {}).get("held_out", {}).get("coverage"),
+        "best_2d_pair": best_pair,
+        "best_2d_coverage": (two.get(best_pair, {}).get("held_out", {}).get("coverage")
+                             if best_pair else None),
+        "margin_separation": c.get("refusal", {}).get("margin_separation"),
+        "decoding_disagreement": c.get("decoding", {}).get("disagreement_rate"),
+        "ladder_significant": sum(
+            1 for x in rep.get("ladder_significance", {}).get("comparisons", [])
+            if x.get("significant")),
+        "ladder_compared": len(
+            rep.get("ladder_significance", {}).get("comparisons", [])),
+        "robustness_kinds": len(rep.get("robustness", {}).get("kinds", [])),
+        "ablated_answered": c.get("refusal", {}).get("ablated_answered_anyway"),
         "risk_control_coverage": c.get("risk_control", {}).get("held_out", {}).get("coverage"),
         "retrieval_lower_bound": c.get("retrieval_sufficiency", {}).get("lower_bound"),
         "oracle_ceiling": d.get("oracle_ceiling"),
