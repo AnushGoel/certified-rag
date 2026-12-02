@@ -169,7 +169,7 @@ def main() -> int:
             msg = tok.apply_chat_template([{"role": "user", "content": e["prompt"]}],
                                           tokenize=False, add_generation_prompt=True)
             enc = tok(msg, return_tensors="pt", truncation=True,
-                      max_length=2048).to(dev)
+                      max_length=2048, add_special_tokens=False).to(dev)
             logits = model(**enc).logits[0, -1].float()
             probs = torch.softmax(logits, dim=-1)
             top = torch.topk(probs, 5)
@@ -209,7 +209,7 @@ def main() -> int:
                                     tokenize=False, add_generation_prompt=True)
             for e in answerable]
     enc = tok(msgs, return_tensors="pt", padding=True, truncation=True,
-              max_length=2048).to(dev)
+              max_length=2048, add_special_tokens=False).to(dev)
     with torch.no_grad():
         gen = model.generate(**enc, max_new_tokens=48, do_sample=False,
                              pad_token_id=tok.pad_token_id)
@@ -255,7 +255,8 @@ def main() -> int:
                 [{"role": "user", "content": e["prompt"]}],
                 tokenize=False, add_generation_prompt=True)
             enc1 = tok(msg, return_tensors="pt", truncation=True,
-                       max_length=2048).to(dev)       # no padding at all
+                       max_length=2048,
+                       add_special_tokens=False).to(dev)   # no padding at all
             out1 = model.generate(**enc1, max_new_tokens=48, do_sample=False,
                                   pad_token_id=tok.pad_token_id)
             ans = tok.decode(out1[0][enc1["input_ids"].shape[1]:],
