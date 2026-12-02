@@ -241,6 +241,43 @@ def main() -> int:
         print("  >> Sampling escapes it, so answering WAS learned - the refusal")
         print("  >> simply owns the argmax. This is a decoding problem.")
 
+    # ---------------------------------------------------------------- 6
+    banner(6, "Batched vs unbatched generation (the contradiction)")
+    print("  Section 3 reads logits from ONE unpadded sequence. Section 4 and")
+    print("  step 9 generate from a LEFT-PADDED BATCH. If those disagree on")
+    print("  the same prompt, every refusal number in the project is a")
+    print("  batching artefact rather than model behaviour.\n")
+
+    one_by_one = []
+    with torch.no_grad():
+        for e in answerable:
+            msg = tok.apply_chat_template(
+                [{"role": "user", "content": e["prompt"]}],
+                tokenize=False, add_generation_prompt=True)
+            enc1 = tok(msg, return_tensors="pt", truncation=True,
+                       max_length=2048).to(dev)       # no padding at all
+            out1 = model.generate(**enc1, max_new_tokens=48, do_sample=False,
+                                  pad_token_id=tok.pad_token_id)
+            ans = tok.decode(out1[0][enc1["input_ids"].shape[1]:],
+                             skip_special_tokens=True).strip()
+            one_by_one.append(ans)
+
+    ref_single = sum(rr.is_refusal(a, g["refusal_token"]) for a in one_by_one)
+    for a in one_by_one:
+        print(f"  {'REFUSE' if rr.is_refusal(a, g['refusal_token']) else 'ANSWER'} "
+              f" {a[:92]!r}")
+    print(f"\n  unbatched refused {ref_single}/{len(answerable)}")
+    print(f"  batched   refused {refused}/{len(answerable)}")
+    if ref_single < refused:
+        print("\n  >> BATCHING ARTEFACT. Left-padded batched generation refuses")
+        print("  >> more than the same prompts run singly. The model learned to")
+        print("  >> answer; the batch is corrupting it. Check that generate()")
+        print("  >> derives position_ids from the attention mask, or generate")
+        print("  >> with batch_size 1.")
+    elif ref_single == refused:
+        print("\n  >> Not batching: single and batched agree, so the refusal")
+        print("  >> is genuine model behaviour under greedy decoding.")
+
     print(f"\n{'=' * 72}\n")
     return 0
 
