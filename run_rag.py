@@ -1644,8 +1644,13 @@ def step_generate(r: Run) -> dict:
                 msgs = [tok.apply_chat_template(
                     [{"role": "user", "content": b["prompt"]}],
                     tokenize=False, add_generation_prompt=True) for b in batch]
+                # add_special_tokens=False to match training exactly.
+                # apply_chat_template already emits every special token the
+                # model expects; letting the tokenizer add more means
+                # generating from a sequence training never saw.
                 enc = tok(msgs, return_tensors="pt", padding=True,
-                          truncation=True, max_length=2048).to(r.device)
+                          truncation=True, max_length=2048,
+                          add_special_tokens=False).to(r.device)
                 gen = model.generate(**enc, max_new_tokens=g["max_new_tokens"],
                                      do_sample=False, pad_token_id=tok.pad_token_id)
                 for seq in gen:
